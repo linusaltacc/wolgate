@@ -1,0 +1,10 @@
+# espoff configuration. Install copies this to /etc/espoff.conf (root:espoff, mode 0640).
+# SECRET must equal ESPOFF_SECRET in wol_esp8266/secrets.h.
+SECRET=CHANGE_ME_AT_LEAST_24_CHARS
+PORT=40010
+# Only packets from these source IPs are considered (the ESP8266 relay). Give it a DHCP reservation.
+ALLOW_FROM=192.168.x.x
+# Seconds between accepting a shutdown and powering off; logins are re-checked at the end.
+DELAY=60
+# Max clock difference accepted on a packet, seconds.
+SKEW=30

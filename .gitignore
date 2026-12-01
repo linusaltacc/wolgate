@@ -1,0 +1,13 @@
+# Real secrets: these stay on your own computers. Generate them with scripts/gen-secrets.py.
+cf_worker/secrets.json
+wol_esp8266/secrets.h
+espoff/espoff.conf
+
+# Tooling / build output
+node_modules/
+.wrangler/
+.dev.vars
+cf_worker/test/.stubbed.mjs
+__pycache__/
+*.pyc
+.DS_Store

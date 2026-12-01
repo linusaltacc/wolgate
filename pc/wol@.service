@@ -1,0 +1,18 @@
+# Re-arms Wake-on-LAN on a wired NIC at boot AND again at shutdown.
+# Without this the NIC reverts to "Wake-on: d" and the PC will not wake from power-off.
+# Template unit: the text after "@" is the interface name (find it with `ip -br link`).
+#
+# Install:  sudo cp pc/wol@.service /etc/systemd/system/ && sudo systemctl daemon-reload \
+#           && sudo systemctl enable --now wol@enp5s0.service && sudo ethtool enp5s0 | grep Wake-on
+[Unit]
+Description=Enable Wake-on-LAN on %i
+After=network.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/ethtool -s %i wol g
+ExecStop=/usr/sbin/ethtool -s %i wol g
+
+[Install]
+WantedBy=multi-user.target
