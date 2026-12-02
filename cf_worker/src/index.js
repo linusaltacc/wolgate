@@ -285,6 +285,12 @@ export class WolState extends DurableObject {
         log: [], login: { fails: 0, lockUntil: 0 },
       };
     }
+    if (!this.s.pc) {
+      // State saved by an earlier version kept the PC's status under a different key. Move it to "pc".
+      const legacy = Object.keys(this.s).find((k) => k !== "pc" && this.s[k] && typeof this.s[k] === "object" && "online" in this.s[k] && "since" in this.s[k]);
+      this.s.pc = legacy ? this.s[legacy] : { online: false, since: 0 };
+      if (legacy) delete this.s[legacy];
+    }
     for (const k of ["cmd", "lastCmd", "confirm", "notifyOff"]) if (!(k in this.s)) this.s[k] = null;
     if (!this.s.shutdown) this.s.shutdown = { state: "none", ts: 0 };
     return this.s;
