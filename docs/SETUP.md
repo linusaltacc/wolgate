@@ -160,8 +160,8 @@ If you do not use ufw, allow `udp/40010` from the ESP8266's IP in whatever firew
 | 1 | `curl http://wol.local/api/health` (LAN) | `{"ok":true,...,"heap":...}` |
 | 2 | `GET /api/status` on the Worker | `esp.alive: true` within ~10 s |
 | 3 | **Wake:** shut the PC down by hand, press **Wake PC** (or `/wake`) | ESP8266 logs `wake request`, the PC boots in ~40 s, Telegram says "the PC is online" |
-| 4 | **Refusal:** keep an SSH session open to the PC, request shutdown (`POST /api/shutdown`) | Worker log: "the PC refused shutdown: N login session(s) active". The PC stays up. |
-| 5 | **Full cycle**, with **no** SSH/desktop sessions on the PC: `POST /api/shutdown` | ~60 s later the PC powers off; Telegram "the PC is off" |
+| 4 | **Refusal:** keep an SSH session open to the PC, request shutdown from the web page (or `/off`, `/confirm`) | Worker log: "the PC refused shutdown: N login session(s) active". The PC stays up. |
+| 5 | **Full cycle**, with **no** SSH/desktop sessions on the PC: shut down from the web page, or `POST /api/shutdown` then `/approve` | ~60 s later the PC powers off; Telegram "the PC is off" |
 | 6 | **Cancel:** request shutdown, then `/cancel` within 60 s | "Shutdown cancelled", the PC stays up |
 | 7 | Telegram `/off`, then `/confirm` within 60 s | as test 5 |
 
@@ -176,10 +176,19 @@ Give the server the Worker's `API_TOKEN` and URL. [`examples/vps-run-on-pc.sh`](
 WOL_URL=https://<host> WOL_API_TOKEN=... PC_SSH=user@<pc> ./vps-run-on-pc.sh 'cd ~/job && ./run.sh'
 ```
 
-It wakes the PC if needed, waits for it, runs the command over SSH (Tailscale), then requests a shutdown only if **it** woke
-the PC. Because espoff refuses while any login exists, a second job in parallel keeps the PC up automatically; the one
-requirement is that the script's own SSH session has closed before the shutdown request (the example sleeps 5 s).
+It wakes the PC if needed, waits for it, runs the command over SSH (Tailscale), then **requests** a shutdown if **it** woke the PC.
+A script can only request: the PC powers off after a human approves on Telegram (`/approve`) or the web page, and the request
+expires after 10 minutes. So an unattended server cannot switch the PC off by itself, **unless you pre-approve it**: before starting a
+long job, send `/allowoff 6h` (or press *Pre-approve* on the web page). The first shutdown request in that window goes through once,
+then the approval is used up. Use `/allowoff api 6h` to limit it to the REST token, and `/revokeoff` to withdraw it. Because espoff also refuses while any login
+exists, a parallel job keeps the PC up; the script's own SSH session must be closed before the request (the example sleeps 5 s).
 The API can **never** force a shutdown. Keep the token secret. It can wake the PC and request a power-off, which the PC still refuses while anyone is logged in.
+
+## 8b. MCP clients (optional)
+
+To let an MCP client (an assistant app or agent) check status and wake the PC, set `MCP_TOKEN` in `cf_worker/secrets.json`, deploy,
+and run `scripts/push-secrets.sh`. The endpoint is `https://<host>/mcp` with `Authorization: Bearer <MCP_TOKEN>`. Shutdown is not
+exposed unless you add `shutdown` to `MCP_TOOLS`. See [`MCP.md`](MCP.md).
 
 ## 9. Updating
 

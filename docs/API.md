@@ -51,19 +51,42 @@ Body optional: `{"force": true}` sends a wake even if the PC is believed to be o
 
 ### `POST /api/shutdown`  (Bearer or cookie)
 Body optional: `{"force": true}`, **honoured only for cookie (web) callers**.
+
+The two kinds of caller are treated differently:
+- **Signed-in human (cookie):** the command is sent straight away. The web page asks for confirmation first.
+- **Script (Bearer token) or MCP assistant:** this only files a **request**. Nothing is sent to the PC until a human approves it
+  (see below). The request expires after 10 minutes, and an approved request is never forced.
 ```
-200 {"queued": true,  "id": "..."}
-200 {"queued": false, "reason": "esp_offline" | "off" | "pending"}
+200 {"queued": true,  "id": "..."}                                   (cookie caller)
+202 {"queued": false, "reason": "approval_required", "expiresInS": 600}   (Bearer caller: waiting for a human)
+200 {"queued": false, "reason": "esp_offline" | "off" | "pending" | "approval_pending"}
 ```
-`queued:true` only means the command is on its way. The outcome arrives within a few seconds in `/api/status`
-(`shutdown.state` = `scheduled` or `refused`) and, for Telegram requests, as a message.
-The PC powers off after the delay (default 60 s) unless cancelled or a login appears.
+Follow it in `/api/status`: `shutdown.state` is `awaiting_approval` (with `shutdown.awaitingApproval.source` and `expiresInS`), then
+`scheduled` or `refused` once approved, or it returns to its previous state if denied or expired. When approved, the PC powers off
+after the delay (default 60 s) unless cancelled or a login appears.
+
+### `POST /api/shutdown/grant` and `POST /api/shutdown/revoke`  (cookie only)
+A human approves the **next** script or assistant shutdown in advance, so an unattended job can finish its work and then power the PC
+off. Body for grant: `{"minutes": 120, "scope": "any"}`. `minutes` is clamped to 5 to 720 (default 120). `scope` is `any`, `api` (the REST token
+only) or `mcp`. The grant is **single use**: the first matching `POST /api/shutdown` (or `shutdown_pc`) while it is active goes straight through
+(`200 {"queued":true,"approvedBy":"standing approval"}`) and consumes it. It is never forced, the PC still refuses while anyone is logged in, the
+60 s delay and cancel still apply, and it is not used up when the PC is already off. Expired or revoked grants are ignored. Bearer and MCP
+tokens get `403`/`401`. Telegram: `/allowoff [api|mcp|any] [90m|2h]` and `/revokeoff`. `GET /api/status` shows an active grant as
+`shutdown.grant` (`{scope, expiresInS}`).
+
+### `POST /api/shutdown/approve` and `POST /api/shutdown/deny`  (cookie only)
+Answer a pending request. **Human sessions only**: the Bearer token gets `403` and the MCP token gets `401`. On Telegram the same
+answers are `/approve` and `/deny`, from an allowed user. Approving returns `{"ok":true,"queued":true}`; with nothing pending (or an
+expired request) it returns `{"ok":false,"reason":"none"}`.
 
 ### `POST /api/shutdown/cancel`  (Bearer or cookie)
 Same response shape as `/api/shutdown`. Cancels a scheduled power-off (the PC replies `cancelled`, or `none` if nothing was scheduled).
 
 ### `POST /api/admin/restart`  (Bearer only)
 Restarts the Durable Object so freshly deployed code takes effect. State is kept. Returns `{"ok":true}`.
+
+### `POST /mcp`  (MCP clients, Bearer `MCP_TOKEN`)
+Stateless MCP server (JSON-RPC 2.0). Disabled (`404`) until `MCP_TOKEN` is set. `GET` is `405`; requests with an `Origin` header are `403` unless allow-listed; bad token `401` with `WWW-Authenticate: Bearer`. Details: [MCP.md](MCP.md).
 
 ### `POST /device/poll`  (ESP8266 only)
 HMAC-signed, see [ARCHITECTURE.md](ARCHITECTURE.md#wire-protocols). Anything unsigned gets `403`, a malformed nonce `400`.
@@ -83,6 +106,8 @@ Requires header `X-Telegram-Bot-Api-Secret-Token: <TELEGRAM_WEBHOOK_SECRET>`, el
 | `/status` | PC online/offline, ESP8266 connected, shutdown state. |
 | `/off` | Arms a shutdown. Reply `/confirm` within 60 s. `/off force` ignores logged-in users. |
 | `/confirm` | Sends the armed shutdown. Replies: scheduled, or refused with the number of sessions. |
+| `/allowoff [api|mcp|any] [2h]` / `/revokeoff` | Approve the next script or assistant shutdown in advance (once, 5 min to 12 h, default 2 h), or withdraw it. |
+| `/approve` / `/deny` | Answer a shutdown that a script or assistant requested (it waits 10 minutes for you). |
 | `/cancel` | Cancels a scheduled power-off. |
 | anything else | Help text. |
 
@@ -92,7 +117,7 @@ H=https://wol-gateway.<subdomain>.workers.dev
 A="Authorization: Bearer $API_TOKEN"
 curl -s -H "$A" $H/api/status
 curl -s -X POST -H "$A" -H 'content-type: application/json' -d '{}' $H/api/wake
-curl -s -X POST -H "$A" -H 'content-type: application/json' -d '{}' $H/api/shutdown
+curl -s -X POST -H "$A" -H 'content-type: application/json' -d '{}' $H/api/shutdown    # files a request (202); a human approves it
 curl -s -X POST -H "$A" -H 'content-type: application/json' -d '{}' $H/api/shutdown/cancel
 ```
 

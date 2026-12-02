@@ -28,7 +28,7 @@ echo "job exit code: $rc"
 
 if [ "$WOKE" = 1 ]; then
   sleep 5   # let our ssh session close so espoff doesn't see it
-  echo "requesting shutdown (PC will power off in about 60 s unless someone is logged in)"
+  echo "requesting shutdown (needs a human approval, or a one-time /allowoff you set beforehand; then the PC powers off in about 60 s unless someone is logged in)"
   api -X POST -d '{}' "$WOL_URL/api/shutdown"; echo
 fi
 exit "$rc"

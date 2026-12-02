@@ -24,16 +24,22 @@ Also in the repo: [`pc/`](pc/) (systemd unit that keeps Wake-on-LAN armed), [`ex
 | Action | Web UI | Telegram | API (Bearer token) |
 |---|---|---|---|
 | Wake | **Wake PC** | `/wake` | `POST /api/wake` |
-| Power off (60 s delay) | **Shut down PC** | `/off` then `/confirm` | `POST /api/shutdown` |
+| Power off (60 s delay) | **Shut down PC** | `/off` then `/confirm` | `POST /api/shutdown` only **requests** it; a human must approve |
 | Power off even if someone is logged in | not offered | `/off force` then `/confirm` | not allowed |
+| Approve or deny a shutdown requested by a script or assistant | **Approve** / **Deny** buttons | `/approve`, `/deny` | not allowed (humans only) |
+| Pre-approve the next script shutdown (once, time-limited) | **Pre-approve** button | `/allowoff 2h`, `/revokeoff` | not allowed (humans only) |
 | Cancel a scheduled power-off | **Cancel shutdown** | `/cancel` | `POST /api/shutdown/cancel` |
 | Status | page | `/status` | `GET /api/status` |
+| Same controls for AI assistants and agents | n/a | n/a | MCP server at `POST /mcp` ([`docs/MCP.md`](docs/MCP.md)) |
 
 Telegram also messages you when the PC is up, when it is off, and when a shutdown is refused or aborted.
 
 **Safety rules built in**
+- **A script or an AI assistant can only request a shutdown.** Nothing is powered off until a human approves it on Telegram
+  (`/approve`) or the web page, and unanswered requests expire after 10 minutes. You can also pre-approve the next one
+  (`/allowoff 2h`): a script that finishes its work can then power the PC off by itself, once. Wakes need no approval.
 - A power-off is **refused if anyone is logged in** (desktop or SSH), and checked **again** when the 60 s are up. Only a
-  human on the web UI/Telegram can `force` it; scripts and the API never can.
+  human on the web UI/Telegram can `force` it; scripts and the API never can, and an approved request is never forced.
 - Nothing is exposed inbound: the ESP8266 and the Worker talk over outbound HTTPS, and the ESP8266 talks to the PC on the LAN
   with signed, replay-protected UDP.
 - The Worker, the ESP8266 and the PC authenticate each other with separate HMAC secrets. See
@@ -62,6 +68,7 @@ The PC itself also needs Wake-on-LAN enabled (BIOS and a systemd unit): [`docs/S
 | [`docs/SETUP.md`](docs/SETUP.md) | Step-by-step install from zero, verification checklist, VPS integration, uninstall |
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Components, data flows, wire protocols, state machine, security model, design decisions |
 | [`docs/API.md`](docs/API.md) | Every HTTP endpoint, Telegram commands, status JSON |
+| [`docs/MCP.md`](docs/MCP.md) | MCP server: tools, setup, security, roadmap (OAuth, running jobs on the PC) |
 | [`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md) | Symptoms, causes and fixes (including the ones this build actually hit) |
 | Per-part READMEs | [`wol_esp8266/`](wol_esp8266/README.md), [`cf_worker/`](cf_worker/README.md), [`espoff/`](espoff/README.md) |
 

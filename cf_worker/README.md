@@ -5,6 +5,7 @@ Public front door for waking and powering off the PC. One Worker script, one Dur
 | File | Purpose |
 |---|---|
 | `src/index.js` | Router, auth, web UI (inline HTML), Telegram webhook, signed device poll, and the `WolState` Durable Object |
+| `src/mcp.js` | Stateless MCP server (`POST /mcp`): tool definitions, JSON-RPC handling, token/origin checks |
 | `wrangler.toml` | Worker name `wol-gateway`, the `STATE` Durable Object binding, SQLite migration `v1` |
 | `secrets.json.example` | Names of all secrets (copy via `scripts/gen-secrets.py` at the repo root) |
 | `scripts/push-secrets.sh` | Uploads `secrets.json` to the deployed Worker (empty values skipped) |
@@ -21,6 +22,9 @@ Public front door for waking and powering off the PC. One Worker script, one Dur
 | `DEVICE_SECRET` | HMAC key shared with the ESP8266 |
 | `TELEGRAM_WEBHOOK_SECRET` | Checked against `X-Telegram-Bot-Api-Secret-Token` |
 | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_ALLOWED_IDS` | Optional. Bot token, and comma-separated numeric user ids allowed to command it |
+| `MCP_TOKEN` | Optional. Bearer token for `/mcp`; the endpoint is disabled (404) without it |
+| `MCP_TOOLS` | Optional. Enabled MCP tools, comma-separated from `status,wake,shutdown,cancel` (default `status,wake,cancel`) |
+| `MCP_ALLOWED_ORIGINS` | Optional. Browser origins allowed to call `/mcp` (default none) |
 
 ## Commands
 ```bash

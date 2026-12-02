@@ -55,8 +55,11 @@ Solution: a tiny always-on device **inside** the LAN (the ESP8266) that only mak
 
 ## Flow 2: shutdown
 
-1. Caller requests a shutdown (web, `/off` + `/confirm`, `POST /api/shutdown`). The Worker refuses if the relay is offline or the PC
-   is already off. A single command may be in flight at a time. It stores `cmd = {id, type: off|cancel, force, source}`
+1. Caller requests a shutdown. A **human** (web click, or Telegram `/off` + `/confirm`) goes straight to step 2. A **script or assistant**
+   (REST token, MCP) only files an *approval request* in the Durable Object and the allowed Telegram users are messaged; nothing is sent
+   until a human answers `/approve` or presses Approve on the web page (the REST and MCP tokens cannot approve), and an unanswered request
+   expires after 10 minutes. If a human has left a one-time **standing approval** (`/allowoff`, or the web button) that matches the caller, the request
+   uses it up and goes straight through instead. The Worker refuses if the relay is offline or the PC is already off. A single command may be in flight at a time. It stores `cmd = {id, type: off|cancel, force, source}`
    (valid 60 s). **`force` is honoured only from the web session / Telegram, never from the bearer-token API.**
 2. The next poll returns `S:<id>:<force>` (or `C:<id>`). The ESP8266 sends one signed UDP packet to the PC (both its wired and
    WiFi addresses), retrying up to 3 × 1.5 s, and waits for the signed reply.
@@ -103,6 +106,8 @@ registered). The Worker checks it, then checks the sender's id against `TELEGRAM
 
 ```
 pending        {id, ts, source}            wake waiting for the ESP8266 to pick up (TTL 5 min)
+approval       {source, ts}                shutdown requested by a script/assistant, waiting for a human (TTL 10 min)
+grant          {scope, expiresAt, by}      a human's one-time advance approval of the next script/assistant shutdown (5 min to 12 h)
 cmd / lastCmd  {id, type, force, ts, source, chat}   shutdown/cancel in flight (TTL 60 s) / last acknowledged
 esp            {lastSeen, rssi, up}        alive when seen within 30 s
 The PC           {online, since}             last heartbeat's ping result
@@ -110,6 +115,24 @@ shutdown       {state: none|scheduled|refused|cancelled|done|failed, ts}
 notify / notifyOff / confirm   Telegram follow-ups and the pending /confirm
 log            last 30 events              login {fails, lockUntil}   5 wrong passwords → 5 min lockout
 ```
+
+## Security model
+
+| Threat | Mitigation |
+|---|---|
+| Someone on the internet hits the web page or API | Password (web) and bearer token (API); 5 wrong passwords lock the login for 5 minutes; the session cookie is `HttpOnly; Secure; SameSite=Strict`; cookie-authenticated POSTs must be `application/json`, which blocks cross-site form posts; strict CSP; secrets are compared in constant time and never logged. |
+| Forged Worker replies telling the ESP8266 to wake or shut down | Every reply is an HMAC over the ESP8266's per-request random nonce, and the ESP8266 ignores any reply that does not verify. TLS certificate checking on the ESP8266 is **off by default** because the signatures already guarantee authenticity (a man in the middle can drop traffic, not forge it). Optional: put the root CA in `wol_esp8266/cf_root.h`. |
+| Someone on your WiFi sends UDP to espoff | Source-IP allow-list, HMAC with a secret that **never leaves the ESP8266 and the PC** (Cloudflare never sees it), a 30 s timestamp window, and one-time ids. An attacker who can both sniff and spoof the ESP8266's address could replay a captured packet within 30 s; that is accepted for a home LAN. |
+| Leaked `API_TOKEN` (for example from a compromised VPS) | It can request a wake and **file a shutdown request**, which does nothing until a human approves it (the token cannot approve). It cannot force, change settings or read secrets. Rotate it by regenerating and running `push-secrets.sh`. |
+| An AI assistant connected over MCP is tricked into acting | `/mcp` has its own token, off until configured. `shutdown_pc` is disabled unless listed in `MCP_TOOLS`, can never be forced, and is marked destructive so clients can ask for confirmation. Tool output contains only fixed strings. See [MCP.md](MCP.md). |
+| Compromised Cloudflare account | Can queue wake and shutdown commands (the ESP8266 will relay them) but cannot reach the PC directly, and `ESPOFF_SECRET` is not stored there. |
+| Code execution on the PC through espoff | The service runs as an unprivileged user with `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp` and address families limited to IPv4 and UNIX sockets. Its only privilege is a polkit rule for `org.freedesktop.login1.power-off`. It never executes anything taken from a packet. |
+| Accidental shutdown | The login-session guard (checked at request time and again after the delay), a 60 s delay, cancel, a two-step confirm in Telegram, a confirm dialog on the web, and `force` only for humans. |
+| The session check fails | Treated as busy, so the shutdown is refused. |
+
+Not covered: physical access, a compromised ESP8266 flash (its secrets are stored there), and sessions being the only definition of
+"busy" (see Limitations). Also, the web-login lockout is global, so someone guessing wrong passwords can lock you out for 5 minutes;
+a per-address lockout would fix that.
 
 ## Design decisions (and what was rejected)
 
