@@ -30,7 +30,7 @@ function describeStatus(st) {
            : st.shutdown.state === "failed" ? "none in progress (the last request failed)"
            : "none in progress";
   const recent = st.log.slice(0, 5).map((e) => `  ${e.agoS}s ago: ${e.m}`).join("\n");
-  return `PC: ${pc}\nRelay: ${relay}\nShutdown: ${sd}${st.pending ? "\nA wake request is waiting to be delivered." : ""}\nRecent events:\n${recent || "  none"}`;
+  return `PC: ${pc}\nRelay: ${relay}\nShutdown: ${sd}${st.pending ? "\nA wake request is waiting to be delivered." : ""}${st.shutdown.grant ? "\nA human has pre-approved one shutdown request for the next " + Math.ceil(st.shutdown.grant.expiresInS / 60) + " minutes." : ""}\nRecent events:\n${recent || "  none"}`;
 }
 
 // name -> definition. `key` is the short name used in MCP_TOOLS.
@@ -64,6 +64,7 @@ const TOOLS = {
       const r = await stub.requestShutdown("mcp", null, false);   // never forced
       if (r.reason === "approval_required") return ok("Shutdown requested. Nothing has been powered off: a human has to approve it in Telegram or on the web page, and the request expires in 10 minutes. Call get_pc_status to see whether it was approved.");
       if (r.reason === "approval_pending") return ok("A shutdown request is already waiting for a human to approve it.");
+      if (r.approvedBy) return ok("Shutdown sent under a human's standing approval. The PC refuses if anyone is logged in; otherwise it powers off after a 60 second delay. Call get_pc_status to see the outcome, or cancel_pc_shutdown to abort.");
       if (r.queued) return ok("Shutdown command sent. The PC refuses while anyone is logged in; otherwise it powers off after a 60 second delay. Call get_pc_status in a few seconds to see the outcome, or cancel_pc_shutdown to abort.");
       if (r.reason === "off") return ok("The PC is already off.");
       if (r.reason === "pending") return ok("Another command is still being delivered. Try again in a few seconds.");

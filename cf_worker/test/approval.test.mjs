@@ -62,4 +62,43 @@ r = await post("/api/shutdown/approve", WEB); check("approving an expired reques
 await poll("online=0&up=12");
 r = await post("/api/shutdown", B); check("no request is filed for a PC that is already off", r.j.reason === "off");
 
+// ---- standing approval (grant): a human approves the next script/assistant shutdown in advance ----
+const JSONH = { "content-type": "application/json" };
+const ack = async (o) => poll("online=1&up=" + (100 + (++n)) + "&sack=" + o.split(":")[1] + "&sres=busy:1");   // clear the in-flight command
+const grantNow = async (b) => (await post("/api/shutdown/grant", WEB, b)).j;
+await poll("online=1&up=20");
+r = await post("/api/shutdown/grant", B, { minutes: 60 }); check("REST token cannot create a grant (403)", r.status === 403);
+r = await post("/api/shutdown/grant", { ...JSONH, Authorization: "Bearer mcp" }); check("MCP token cannot create a grant (401)", r.status === 401);
+r = await post("/api/shutdown/revoke", B); check("REST token cannot revoke (403)", r.status === 403);
+await tg(7, "/allowoff 1h"); check("a Telegram stranger cannot create a grant", (await st()).shutdown.grant === null);
+let g = await grantNow({ minutes: 1 }); check("grant length is clamped to a 5 minute minimum", g.ok && g.minutes === 5);
+g = await grantNow({ minutes: 99999, scope: "whatever" }); check("clamped to 12 h max; unknown scope becomes any", g.minutes === 720 && g.scope === "any");
+await post("/api/shutdown/revoke", WEB);
+
+await grantNow({ minutes: 60, scope: "api" });
+r = await mcp("shutdown_pc"); check("grant scoped to api does not apply to an MCP request", /human has to approve/.test(r.content[0].text));
+await tg(42, "/deny");
+r = await post("/api/shutdown", B, { force: true });
+check("with a grant the first REST request goes straight through", r.status === 200 && r.j.queued === true && r.j.approvedBy === "standing approval", JSON.stringify(r.j));
+out = await poll("online=1&up=30"); check("ESP receives the command, still NOT forced", /^S:[0-9a-f]{8}:0$/.test(out), out);
+check("the grant is used up by that one request", (await st()).shutdown.grant === null);
+await ack(out);
+r = await post("/api/shutdown", B); check("the next request needs approval again", r.status === 202 && r.j.reason === "approval_required");
+await tg(42, "/deny");
+
+await grantNow({ minutes: 30 }); doObj.s.grant.expiresAt = Date.now() - 1000;
+r = await post("/api/shutdown", B); check("an expired grant is ignored", r.status === 202); await tg(42, "/deny");
+
+await grantNow({ minutes: 30 }); await tg(42, "/revokeoff");
+check("Telegram /revokeoff withdraws it", (await st()).shutdown.grant === null);
+r = await post("/api/shutdown", B); check("after revoking, requests need approval", r.status === 202); await tg(42, "/deny");
+
+await tg(42, "/allowoff mcp 90m"); s = await st();
+check("Telegram /allowoff mcp 90m sets scope and length", s.shutdown.grant && s.shutdown.grant.scope === "mcp" && Math.abs(s.shutdown.grant.expiresInS - 5400) < 5, JSON.stringify(s.shutdown.grant));
+r = await post("/api/shutdown", B); check("an mcp-scoped grant does not cover the REST token", r.status === 202); await tg(42, "/deny");
+r = await mcp("shutdown_pc"); check("an MCP request uses the mcp grant", /standing approval/.test(r.content[0].text), r.content[0].text.slice(0, 50));
+out = await poll("online=1&up=40"); check("the MCP shutdown also reaches the ESP unforced", /^S:[0-9a-f]{8}:0$/.test(out), out); await ack(out);
+
+await grantNow({ minutes: 60 }); await poll("online=0&up=50");
+r = await post("/api/shutdown", B); check("a grant is not wasted on a PC that is already off", r.j.reason === "off" && (await st()).shutdown.grant !== null);
 console.log(fails ? "\n" + fails + " FAILED" : "\nall passed"); process.exit(fails ? 1 : 0);

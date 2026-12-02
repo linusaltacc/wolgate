@@ -21,6 +21,7 @@ const SESSION_SECONDS = 30 * 24 * 3600;
 const DO_NAME = "v2";
 const CMD_TTL_MS = 60 * 1000;       // an undelivered shutdown/cancel command is dropped after this
 const APPROVAL_TTL_MS = 10 * 60 * 1000;   // a shutdown requested by a script/assistant waits this long for a human
+const GRANT_MIN_MIN = 5, GRANT_MAX_MIN = 12 * 60, GRANT_DEFAULT_MIN = 120;   // standing shutdown approval length, minutes
 const isHuman = (source) => source === "web" || source === "telegram";
 
 // ---------- crypto helpers ----------
@@ -112,8 +113,9 @@ function statusText(st) {
   const pc = st.pc.online === null ? "PC: unknown"
              : st.pc.online ? "PC: ONLINE for " + fmtAgo(st.pc.sinceS)
              : "PC: offline for " + fmtAgo(st.pc.sinceS);
-  const sd = st.shutdown.state === "awaiting_approval" ? "\nA shutdown was requested by " + st.shutdown.awaitingApproval.source + " and is waiting for approval (/approve or /deny)."
-           : st.shutdown.state === "scheduled" ? "\nShutdown scheduled (send /cancel to abort)." : st.shutdown.pending ? "\nShutdown command pending delivery." : "";
+  const gr = st.shutdown.grant ? "\nA one-time shutdown approval is active for " + Math.ceil(st.shutdown.grant.expiresInS / 60) + " more minutes (" + st.shutdown.grant.scope + ")." : "";
+  const sd = (st.shutdown.state === "awaiting_approval" ? "\nA shutdown was requested by " + st.shutdown.awaitingApproval.source + " and is waiting for approval (/approve or /deny)."
+           : st.shutdown.state === "scheduled" ? "\nShutdown scheduled (send /cancel to abort)." : st.shutdown.pending ? "\nShutdown command pending delivery." : "") + gr;
   return pc + "\n" + esp + (st.pending ? "\nWake request pending delivery." : "") + sd;
 }
 
@@ -158,12 +160,22 @@ async function handleTelegram(request, env, stub) {
   } else if (cmd === "/deny") {
     const r = await stub.denyShutdown("telegram");
     await tgSend(env, chat, r.ok ? "Denied. The PC stays on." : "Nothing is waiting for approval.");
+  } else if (cmd === "/allowoff") {
+    const parts = m.text.trim().toLowerCase().split(/\s+/).slice(1);
+    const scope = parts.find((x) => ["api", "mcp", "any"].includes(x)) || "any";
+    const dur = parts.find((x) => /^\d+(m|h)$/.test(x));
+    const minutes = dur ? parseInt(dur, 10) * (dur.endsWith("h") ? 60 : 1) : GRANT_DEFAULT_MIN;
+    const r = await stub.grantShutdown("telegram", minutes, scope);
+    await tgSend(env, chat, "Approved in advance for " + r.minutes + " minutes (" + (r.scope === "any" ? "any script or assistant" : r.scope) + "). The first shutdown request in that time goes through without asking, once. The PC still refuses if anyone is logged in, waits 60 s, and you can /cancel. Send /revokeoff to withdraw it.");
+  } else if (cmd === "/revokeoff") {
+    const r = await stub.revokeShutdown("telegram");
+    await tgSend(env, chat, r.ok ? "Standing shutdown approval withdrawn." : "No standing approval was active.");
   } else if (cmd === "/cancel") {
     const r = await stub.requestCancel("telegram", chat);
     if (!r.queued) await tgSend(env, chat, r.reason === "pending" ? "Another command is still being delivered, try again in a few seconds." : r.reason === "off" ? "The PC is already off." : "The ESP8266 relay is not connected.");
     else await tgSend(env, chat, "Cancel sent to the PC.");
   } else {
-    await tgSend(env, chat, "Commands:\n/wake  power on the PC\n/off  power off the PC (then /confirm)\n/off force  even if someone is logged in\n/approve, /deny  answer a shutdown requested by a script or assistant\n/cancel  abort a scheduled shutdown\n/status  current state");
+    await tgSend(env, chat, "Commands:\n/wake  power on the PC\n/off  power off the PC (then /confirm)\n/off force  even if someone is logged in\n/approve, /deny  answer a shutdown requested by a script or assistant\n/allowoff [api|mcp|any] [2h]  approve the next script shutdown in advance (once)\n/revokeoff  withdraw that\n/cancel  abort a scheduled shutdown\n/status  current state");
   }
   return ok;
 }
@@ -260,6 +272,15 @@ async function route(request, env, stub) {
     const r = await stub.requestShutdown(src, null, force);   // scripts only create a request; a human approves it
     return json(r, r.reason === "approval_required" ? 202 : 200);
   }
+  if ((path === "/api/shutdown/grant" || path === "/api/shutdown/revoke") && method === "POST") {
+    const src = await authSource(request, env);
+    if (!src) return json({ error: "unauthorized" }, 401);
+    if (src !== "web") return json({ error: "a standing approval needs a signed-in human session" }, 403);
+    if (!jsonRequired(request, src)) return json({ error: "content-type must be application/json" }, 415);
+    let b = {};
+    try { b = await request.json(); } catch {}
+    return json(path.endsWith("/grant") ? await stub.grantShutdown("web", Number(b.minutes), b.scope) : await stub.revokeShutdown("web"));
+  }
   if ((path === "/api/shutdown/approve" || path === "/api/shutdown/deny") && method === "POST") {
     const src = await authSource(request, env);
     if (!src) return json({ error: "unauthorized" }, 401);
@@ -310,7 +331,7 @@ export class WolState extends DurableObject {
       this.s.pc = legacy ? this.s[legacy] : { online: false, since: 0 };
       if (legacy) delete this.s[legacy];
     }
-    for (const k of ["cmd", "lastCmd", "confirm", "notifyOff", "approval"]) if (!(k in this.s)) this.s[k] = null;
+    for (const k of ["cmd", "lastCmd", "confirm", "notifyOff", "approval", "grant"]) if (!(k in this.s)) this.s[k] = null;
     if (!this.s.shutdown) this.s.shutdown = { state: "none", ts: 0 };
     return this.s;
   }
@@ -377,14 +398,46 @@ export class WolState extends DurableObject {
     const s = await this.load(), now = Date.now();
     if (!this.espAlive(s, now)) return { queued: false, reason: "esp_offline" };
     if (!s.pc.online) return { queued: false, reason: "off" };
+    const g = s.grant;
+    if (g && now < g.expiresAt && (g.scope === "any" || g.scope === source)) {
+      // A human approved the next script/assistant shutdown in advance. Use it once; never forced.
+      const r = await this.queueCmd("off", source, null, false);
+      if (!r.queued) return r;
+      s.grant = null;
+      this.addLog(s, "standing approval used by " + source);
+      await this.save();
+      await this.notifyApprovers("A shutdown was requested by " + source + " under your standing approval. The PC powers off in about a minute unless someone is logged in. Send /cancel to stop it.");
+      return { ...r, approvedBy: "standing approval" };
+    }
     if (s.approval && now - s.approval.ts < APPROVAL_TTL_MS) return { queued: false, reason: "approval_pending", expiresInS: Math.round((APPROVAL_TTL_MS - (now - s.approval.ts)) / 1000) };
     if (s.cmd && now - s.cmd.ts < CMD_TTL_MS) return { queued: false, reason: "pending" };
     s.approval = { source, ts: now };
     this.addLog(s, "shutdown requested via " + source + ", waiting for approval");
     await this.save();
-    const ids = (this.env.TELEGRAM_ALLOWED_IDS || "").split(",").map((x) => x.trim()).filter(Boolean);
-    for (const id of ids) await tgSend(this.env, id, "A shutdown of the PC was requested by " + source + ". Send /approve to allow it (the PC still refuses if anyone is logged in) or /deny. It expires in 10 minutes.");
+    await this.notifyApprovers("A shutdown of the PC was requested by " + source + ". Send /approve to allow it (the PC still refuses if anyone is logged in) or /deny. It expires in 10 minutes.");
     return { queued: false, reason: "approval_required", expiresInS: APPROVAL_TTL_MS / 1000 };
+  }
+  async notifyApprovers(text) {
+    const ids = (this.env.TELEGRAM_ALLOWED_IDS || "").split(",").map((x) => x.trim()).filter(Boolean);
+    for (const id of ids) await tgSend(this.env, id, text);
+  }
+  // A human approves the next script/assistant shutdown in advance (one use, time limited, optionally limited to api or mcp).
+  async grantShutdown(by, minutes, scope) {
+    const s = await this.load(), now = Date.now();
+    const mins = Math.max(GRANT_MIN_MIN, Math.min(GRANT_MAX_MIN, Math.round(Number.isFinite(minutes) && minutes > 0 ? minutes : GRANT_DEFAULT_MIN)));
+    const sc = ["api", "mcp", "any"].includes(scope) ? scope : "any";
+    s.grant = { expiresAt: now + mins * MIN, scope: sc, by };
+    this.addLog(s, "standing shutdown approval granted via " + by + " for " + sc + ", " + mins + " min");
+    await this.save();
+    return { ok: true, minutes: mins, scope: sc };
+  }
+  async revokeShutdown(by) {
+    const s = await this.load();
+    if (!s.grant) return { ok: false, reason: "none" };
+    s.grant = null;
+    this.addLog(s, "standing shutdown approval withdrawn via " + by);
+    await this.save();
+    return { ok: true };
   }
   async approveShutdown(by, chat) {
     const s = await this.load(), now = Date.now(), a = s.approval;
@@ -484,6 +537,7 @@ export class WolState extends DurableObject {
         await this.cmdResult(s, c, p.sres || "");
       }
     }
+    if (s.grant && now >= s.grant.expiresAt) { this.addLog(s, "standing shutdown approval expired unused"); s.grant = null; }
     if (s.approval && now - s.approval.ts >= APPROVAL_TTL_MS) { this.addLog(s, "shutdown approval request expired"); s.approval = null; }
     if (s.cmd && now - s.cmd.ts > CMD_TTL_MS) { this.addLog(s, "command expired undelivered"); s.cmd = null; }
     if (!p.online && s.notifyOff) {
@@ -524,6 +578,7 @@ export class WolState extends DurableObject {
       shutdown: {
         state: s.approval && now - s.approval.ts < APPROVAL_TTL_MS ? "awaiting_approval" : s.shutdown.state,
         ageS: s.shutdown.ts ? Math.round((now - s.shutdown.ts) / 1000) : null, pending: !!s.cmd,
+        grant: s.grant && now < s.grant.expiresAt ? { scope: s.grant.scope, expiresInS: Math.round((s.grant.expiresAt - now) / 1000) } : null,
         awaitingApproval: s.approval && now - s.approval.ts < APPROVAL_TTL_MS ? { source: s.approval.source, expiresInS: Math.round((APPROVAL_TTL_MS - (now - s.approval.ts)) / 1000) } : null,
       },
       lastWake: s.lastWake ? { agoS: Math.round((now - s.lastWake.ts) / 1000), source: s.lastWake.source } : null,
@@ -572,6 +627,7 @@ ul{list-style:none;margin:14px 0 0;padding:0;font-size:13px;color:var(--mut)}li{
 <div class="row"><span id="d2" class="dot"></span><span class="lbl">Wake relay (ESP8266)</span><span id="v2" class="val">…</span></div>
 <button id="wake">Wake PC</button>
 <button id="off" class="ghost2">Shut down PC</button><button id="cancel" class="ghost hide">Cancel shutdown</button><div id="msg"></div>
+<div id="grantbox" style="margin-top:12px;font-size:14px;color:var(--mut)"><span id="grantt"></span> <select id="gmin" style="padding:6px;border-radius:6px;background:transparent;color:inherit;border:1px solid var(--off)"><option value="30">30 min</option><option value="60">1 h</option><option value="120" selected>2 h</option><option value="360">6 h</option><option value="720">12 h</option></select> <button id="grant" class="ghost" style="width:auto;margin:0;padding:6px 10px">Pre-approve one script shutdown</button><button id="revoke" class="ghost hide" style="width:auto;margin:0;padding:6px 10px">Withdraw</button></div>
 <div id="appr" class="hide" style="margin-top:12px;padding:12px;border:1px solid var(--bad);border-radius:10px;font-size:14px"><div id="apprt" style="margin-bottom:8px"></div><button id="yes" style="margin-top:0">Approve shutdown</button><button id="no" class="ghost">Deny</button></div>
 <ul id="log"></ul>
 <button class="ghost" id="out">Sign out</button>
@@ -591,6 +647,9 @@ async function refresh(){
   $('d2').className='dot'+(j.esp.alive?' on':' bad');
   $('v2').textContent=j.esp.alive?'connected':'offline (seen '+ago(j.esp.lastSeenAgoS)+' ago)';
   $('off').disabled=(a!==true)||j.shutdown.state==='scheduled';
+  const gr=j.shutdown.grant;
+  $('grantt').textContent=gr?('A script may shut the PC down once, for '+Math.ceil(gr.expiresInS/60)+' more min.'):'';
+  $('gmin').className=gr?'hide':'';$('grant').className=gr?'ghost hide':'ghost';$('revoke').className=gr?'ghost':'ghost hide';
   const ap=j.shutdown.awaitingApproval;$('appr').className=ap?'':'hide';
   if(ap)$('apprt').textContent='A shutdown was requested by '+ap.source+'. Approve it? (expires in '+Math.ceil(ap.expiresInS/60)+' min)';
   $('cancel').className='ghost'+(j.shutdown.state==='scheduled'&&a===true?'':' hide');
@@ -617,6 +676,15 @@ $('off').onclick=async function(){
     $('msg').textContent=!r.ok?'Failed':j.queued?'Shutdown sent. PC confirms within a few seconds.':j.reason==='off'?'Already off.':j.reason==='pending'?'A command is already being delivered.':j.reason==='esp_offline'?'Relay offline.':'Done';
   }catch(e){$('msg').textContent='Request failed'}
   setTimeout(refresh,8000);
+};
+$('grant').onclick=async function(){
+  if(!confirm('Let the next shutdown request from a script or assistant go through once, without asking again? The PC still refuses if anyone is logged in.'))return;
+  try{const r=await call('/api/shutdown/grant','POST',{minutes:Number($('gmin').value)});const j=await r.json();$('msg').textContent=j.ok?'Pre-approved for '+j.minutes+' minutes (one use).':'Could not set it'}catch(e){$('msg').textContent='Request failed'}
+  setTimeout(refresh,500);
+};
+$('revoke').onclick=async function(){
+  try{await call('/api/shutdown/revoke','POST',{});$('msg').textContent='Pre-approval withdrawn.'}catch(e){$('msg').textContent='Request failed'}
+  setTimeout(refresh,500);
 };
 $('yes').onclick=async function(){
   try{const r=await call('/api/shutdown/approve','POST',{});const j=await r.json();$('msg').textContent=j.ok?'Approved. The PC confirms within a few seconds.':'Could not approve ('+(j.reason||r.status)+')'}catch(e){$('msg').textContent='Request failed'}
