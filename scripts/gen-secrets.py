@@ -11,6 +11,7 @@ Creates (mode 600, all git-ignored):
 
 Secrets that must match across components are generated once and written to both sides:
     DEVICE_SECRET  Worker <-> ESP8266 (signs polls)
+    MCP_TOKEN      bearer token for the /mcp endpoint (independent of API_TOKEN)
     ESPOFF secret  ESP8266 <-> espoff (signs shutdown packets; never given to Cloudflare)
 No values are printed. You still fill in: WiFi name/password, CF_HOST (after deploying the Worker),
 the PC's name/MAC/IP (PC_NAME, PC_MAC, PC_IP), and optionally the Telegram bot token + your numeric Telegram id.
@@ -43,7 +44,8 @@ device, espoff_secret = hexs(), hexs()
 w = json.loads(targets["worker"][1].read_text())
 w.update({"API_TOKEN": hexs(), "DEVICE_SECRET": device, "SESSION_SECRET": hexs(),
           "WEB_PASSWORD": "".join(secrets.choice(alnum) for _ in range(20)),
-          "TELEGRAM_WEBHOOK_SECRET": hexs(), "TELEGRAM_BOT_TOKEN": "", "TELEGRAM_ALLOWED_IDS": ""})
+          "TELEGRAM_WEBHOOK_SECRET": hexs(), "TELEGRAM_BOT_TOKEN": "", "TELEGRAM_ALLOWED_IDS": "",
+          "MCP_TOKEN": hexs(), "MCP_TOOLS": "status,wake,cancel", "MCP_ALLOWED_ORIGINS": ""})
 targets["worker"][0].write_text(json.dumps(w, indent=2) + "\n")
 
 # Firmware

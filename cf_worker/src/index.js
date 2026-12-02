@@ -8,6 +8,7 @@
 // All state lives in one Durable Object (WolState).
 
 import { DurableObject } from "cloudflare:workers";
+import { handleMcp } from "./mcp.js";
 
 const enc = new TextEncoder();
 const MIN = 60 * 1000;
@@ -208,6 +209,7 @@ async function route(request, env, stub) {
   }
   if (path === "/device/poll" && method === "POST") return devicePoll(request, env, stub);
   if (path === "/telegram/webhook" && method === "POST") return handleTelegram(request, env, stub);
+  if (path === "/mcp") return handleMcp(request, env, stub, tokenEq);
 
   if (path === "/api/login" && method === "POST") {
     if (await stub.loginLocked()) return json({ error: "too many attempts, try later" }, 429);
