@@ -464,7 +464,8 @@ export class WolState extends DurableObject {
     const i = res.indexOf(":");
     const kind = i < 0 ? res : res.slice(0, i);
     const detail = i < 0 ? "" : res.slice(i + 1);
-    const say = (t) => (c.chat ? tgSend(this.env, c.chat, t) : null);
+    // Reply to whoever asked on Telegram; otherwise (web, script, standing approval) tell every allowed Telegram user.
+    const say = (t) => (c.chat ? tgSend(this.env, c.chat, t) : this.notifyApprovers(t));
     switch (kind) {
       case "scheduled":
         s.shutdown = { state: "scheduled", ts: now };
@@ -544,6 +545,7 @@ export class WolState extends DurableObject {
       if (now - s.notifyOff.ts < 10 * MIN) {
         s.shutdown = { state: "done", ts: now };
         if (s.notifyOff.chat) await tgSend(this.env, s.notifyOff.chat, "The PC is off.");
+        else await this.notifyApprovers("The PC is off.");
       }
       s.notifyOff = null;
     }

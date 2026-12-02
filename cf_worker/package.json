@@ -5,7 +5,7 @@
   "scripts": {
     "deploy": "wrangler deploy",
     "dev": "wrangler dev",
-    "test": "node test/build-stub.mjs && node test/wake.test.mjs && node test/shutdown.test.mjs && node test/mcp.test.mjs && node test/migration.test.mjs && node test/approval.test.mjs"
+    "test": "node test/build-stub.mjs && node test/wake.test.mjs && node test/shutdown.test.mjs && node test/mcp.test.mjs && node test/migration.test.mjs && node test/approval.test.mjs && node test/notify.test.mjs"
   },
   "devDependencies": {
     "wrangler": "^4.70.0"
