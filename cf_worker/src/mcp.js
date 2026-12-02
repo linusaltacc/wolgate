@@ -23,7 +23,8 @@ function describeStatus(st) {
   const pc = st.pc.online === null ? "unknown (the relay is offline, so the PC state cannot be read)"
            : st.pc.online ? "online" : "offline";
   const relay = st.esp.alive ? "connected" : "OFFLINE";
-  const sd = st.shutdown.state === "scheduled" ? "a shutdown is scheduled and the PC will power off shortly"
+  const sd = st.shutdown.state === "awaiting_approval" ? "a shutdown was requested and is waiting for a human to approve it"
+           : st.shutdown.state === "scheduled" ? "a shutdown is scheduled and the PC will power off shortly"
            : st.shutdown.pending ? "a shutdown command is being delivered"
            : st.shutdown.state === "refused" ? "none in progress (the last request was refused because someone is logged in)"
            : st.shutdown.state === "failed" ? "none in progress (the last request failed)"
@@ -56,11 +57,13 @@ const TOOLS = {
   },
   shutdown: {
     name: "shutdown_pc",
-    title: "Shut down the PC",
-    description: "Power off the home PC after a 60 second delay. The PC refuses if anyone is logged in, so this never interrupts an active session, and the shutdown can be cancelled with cancel_pc_shutdown during the delay. Check get_pc_status a few seconds later to see whether it was accepted or refused.",
+    title: "Request a PC shutdown (needs human approval)",
+    description: "Request a shutdown of the home PC. This only files a request: nothing happens until a human approves it in Telegram or on the web page (it expires after 10 minutes). If approved, the PC still refuses while anyone is logged in, powers off after a 60 second delay, and the shutdown can be cancelled with cancel_pc_shutdown. Check get_pc_status to see where the request stands.",
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
     run: async (stub) => {
       const r = await stub.requestShutdown("mcp", null, false);   // never forced
+      if (r.reason === "approval_required") return ok("Shutdown requested. Nothing has been powered off: a human has to approve it in Telegram or on the web page, and the request expires in 10 minutes. Call get_pc_status to see whether it was approved.");
+      if (r.reason === "approval_pending") return ok("A shutdown request is already waiting for a human to approve it.");
       if (r.queued) return ok("Shutdown command sent. The PC refuses while anyone is logged in; otherwise it powers off after a 60 second delay. Call get_pc_status in a few seconds to see the outcome, or cancel_pc_shutdown to abort.");
       if (r.reason === "off") return ok("The PC is already off.");
       if (r.reason === "pending") return ok("Another command is still being delivered. Try again in a few seconds.");

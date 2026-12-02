@@ -13,13 +13,17 @@ async function poll(body){ const nc=nonce(); const sig=await hmac("dev","poll|"+
 const B={Authorization:"Bearer tok","content-type":"application/json"};
 const api=async(path,body={},h=B)=>(await (await f(path,{method:"POST",headers:h,body:JSON.stringify(body)})).json());
 const st=async()=>(await (await f("/api/status",{headers:B})).json());
+const lg0=await f("/api/login",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({password:"pw"})});
+const cookie=lg0.headers.get("Set-Cookie").split(";")[0];
+const WEB={"content-type":"application/json",Cookie:cookie};
+const sd=(b={})=>api("/api/shutdown",b,WEB);      // a signed-in human: shuts down directly (REST/MCP callers need approval, see approval.test.mjs)
 let fails=0; const check=(name,cond,extra="")=>{console.log((cond?"PASS":"FAIL")+"  "+name+(extra?"  "+extra:"")); if(!cond)fails++;};
 
 await poll("online=1&rssi=-50&up=1");
-check("shutdown refused while PC off? (n/a) queue ok", (await api("/api/shutdown",{force:true})).queued===true);
+check("web shutdown queues directly (no approval for a human)", (await sd()).queued===true);
 let p=await poll("online=1&rssi=-50&up=2"); const m=p.out.match(/^S:([0-9a-f]{8}):(\d)$/);
-check("ESP gets S:<id>:0 (api cannot force)", !!m && m[2]==="0" && p.sigOk, p.out);
-check("2nd request while pending is refused", (await api("/api/shutdown")).reason==="pending");
+check("ESP gets S:<id>:0 (not forced by default)", !!m && m[2]==="0" && p.sigOk, p.out);
+check("2nd request while pending is refused", (await sd()).reason==="pending");
 p=await poll("online=1&rssi=-50&up=7&sack="+m[1]+"&sres=scheduled:60");
 check("ack clears command", p.out==="N", p.out);
 let s=await st(); check("state=scheduled", s.shutdown.state==="scheduled" && s.shutdown.pending===false, JSON.stringify(s.shutdown));
@@ -27,20 +31,18 @@ check("cancel queued", (await api("/api/shutdown/cancel")).queued===true);
 p=await poll("online=1&rssi=-50&up=12"); const c=p.out.match(/^C:([0-9a-f]{8})$/); check("ESP gets C:<id>", !!c, p.out);
 await poll("online=1&rssi=-50&up=17&sack="+c[1]+"&sres=cancelled");
 check("state=cancelled", (await st()).shutdown.state==="cancelled");
-await api("/api/shutdown"); p=await poll("online=1&up=20"); const b=p.out.match(/^S:([0-9a-f]{8})/);
+await sd(); p=await poll("online=1&up=20"); const b=p.out.match(/^S:([0-9a-f]{8})/);
 await poll("online=1&up=25&sack="+b[1]+"&sres=busy:2");
 check("busy -> state=refused", (await st()).shutdown.state==="refused");
 // web session may force
-const lg=await f("/api/login",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({password:"pw"})});
-const cookie=lg.headers.get("Set-Cookie").split(";")[0];
-check("web session can force", (await api("/api/shutdown",{force:true},{"content-type":"application/json",Cookie:cookie})).queued===true);
+check("web session can force", (await sd({force:true})).queued===true);
 p=await poll("online=1&up=30"); const fz=p.out.match(/^S:([0-9a-f]{8}):1$/); check("ESP gets force=1", !!fz, p.out);
 await poll("online=1&up=35&sack="+fz[1]+"&sres=scheduled:60");
 // PC powers off -> done
 await poll("online=0&up=100"); check("PC offline -> state=done", (await st()).shutdown.state==="done");
-check("shutdown refused when the PC already off", (await api("/api/shutdown")).reason==="off");
+check("shutdown refused when the PC already off", (await sd()).reason==="off");
 // late async abort result for an old id still processed
-await poll("online=1&up=120"); await api("/api/shutdown"); p=await poll("online=1&up=121"); const z=p.out.match(/^S:([0-9a-f]{8})/);
+await poll("online=1&up=120"); await sd(); p=await poll("online=1&up=121"); const z=p.out.match(/^S:([0-9a-f]{8})/);
 await poll("online=1&up=122&sack="+z[1]+"&sres=scheduled:60"); await poll("online=1&up=190&sack="+z[1]+"&sres=abort:1");
 check("late abort handled", (await st()).shutdown.state==="refused");
 // telegram arm/confirm

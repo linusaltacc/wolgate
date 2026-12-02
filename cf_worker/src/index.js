@@ -20,6 +20,8 @@ const SESSION_SECONDS = 30 * 24 * 3600;
 // this name (state is transient, losing it is harmless).
 const DO_NAME = "v2";
 const CMD_TTL_MS = 60 * 1000;       // an undelivered shutdown/cancel command is dropped after this
+const APPROVAL_TTL_MS = 10 * 60 * 1000;   // a shutdown requested by a script/assistant waits this long for a human
+const isHuman = (source) => source === "web" || source === "telegram";
 
 // ---------- crypto helpers ----------
 async function hmacHex(secret, msg) {
@@ -110,7 +112,8 @@ function statusText(st) {
   const pc = st.pc.online === null ? "PC: unknown"
              : st.pc.online ? "PC: ONLINE for " + fmtAgo(st.pc.sinceS)
              : "PC: offline for " + fmtAgo(st.pc.sinceS);
-  const sd = st.shutdown.state === "scheduled" ? "\nShutdown scheduled (send /cancel to abort)." : st.shutdown.pending ? "\nShutdown command pending delivery." : "";
+  const sd = st.shutdown.state === "awaiting_approval" ? "\nA shutdown was requested by " + st.shutdown.awaitingApproval.source + " and is waiting for approval (/approve or /deny)."
+           : st.shutdown.state === "scheduled" ? "\nShutdown scheduled (send /cancel to abort)." : st.shutdown.pending ? "\nShutdown command pending delivery." : "";
   return pc + "\n" + esp + (st.pending ? "\nWake request pending delivery." : "") + sd;
 }
 
@@ -147,12 +150,20 @@ async function handleTelegram(request, env, stub) {
     else if (r.reason === "pending") await tgSend(env, chat, "A shutdown is already queued.");
     else if (!r.queued) await tgSend(env, chat, "Could not queue shutdown: " + r.reason);
     else await tgSend(env, chat, "Shutdown sent to the PC. I'll message you when it is off (or if it refuses).");
+  } else if (cmd === "/approve") {
+    const r = await stub.approveShutdown("telegram", chat);
+    if (r.reason === "none") await tgSend(env, chat, "Nothing is waiting for approval (requests expire after 10 minutes).");
+    else if (!r.ok) await tgSend(env, chat, "Could not queue the shutdown: " + r.reason);
+    else await tgSend(env, chat, "Approved. Shutdown sent to the PC. I'll message you when it is off (or if it refuses).");
+  } else if (cmd === "/deny") {
+    const r = await stub.denyShutdown("telegram");
+    await tgSend(env, chat, r.ok ? "Denied. The PC stays on." : "Nothing is waiting for approval.");
   } else if (cmd === "/cancel") {
     const r = await stub.requestCancel("telegram", chat);
     if (!r.queued) await tgSend(env, chat, r.reason === "pending" ? "Another command is still being delivered, try again in a few seconds." : r.reason === "off" ? "The PC is already off." : "The ESP8266 relay is not connected.");
     else await tgSend(env, chat, "Cancel sent to the PC.");
   } else {
-    await tgSend(env, chat, "Commands:\n/wake  power on the PC\n/off  power off the PC (then /confirm)\n/off force  even if someone is logged in\n/cancel  abort a scheduled shutdown\n/status  current state");
+    await tgSend(env, chat, "Commands:\n/wake  power on the PC\n/off  power off the PC (then /confirm)\n/off force  even if someone is logged in\n/approve, /deny  answer a shutdown requested by a script or assistant\n/cancel  abort a scheduled shutdown\n/status  current state");
   }
   return ok;
 }
@@ -246,7 +257,15 @@ async function route(request, env, stub) {
     let force = false;
     try { force = !!(await request.json()).force; } catch {}
     if (src === "api") force = false;          // scripts/VPS can never override the busy guard
-    return json(await stub.requestShutdown(src, null, force));
+    const r = await stub.requestShutdown(src, null, force);   // scripts only create a request; a human approves it
+    return json(r, r.reason === "approval_required" ? 202 : 200);
+  }
+  if ((path === "/api/shutdown/approve" || path === "/api/shutdown/deny") && method === "POST") {
+    const src = await authSource(request, env);
+    if (!src) return json({ error: "unauthorized" }, 401);
+    if (src !== "web") return json({ error: "approval needs a signed-in human session" }, 403);
+    if (!jsonRequired(request, src)) return json({ error: "content-type must be application/json" }, 415);
+    return json(path.endsWith("/approve") ? await stub.approveShutdown("web", null) : await stub.denyShutdown("web"));
   }
   if (path === "/api/admin/restart" && method === "POST") {
     const h = request.headers.get("Authorization") || "";
@@ -291,7 +310,7 @@ export class WolState extends DurableObject {
       this.s.pc = legacy ? this.s[legacy] : { online: false, since: 0 };
       if (legacy) delete this.s[legacy];
     }
-    for (const k of ["cmd", "lastCmd", "confirm", "notifyOff"]) if (!(k in this.s)) this.s[k] = null;
+    for (const k of ["cmd", "lastCmd", "confirm", "notifyOff", "approval"]) if (!(k in this.s)) this.s[k] = null;
     if (!this.s.shutdown) this.s.shutdown = { state: "none", ts: 0 };
     return this.s;
   }
@@ -351,7 +370,40 @@ export class WolState extends DurableObject {
     await this.save();
     return { queued: true, id: s.cmd.id };
   }
-  requestShutdown(source, chat, force) { return this.queueCmd("off", source, chat, force); }
+  // A human (web click, Telegram /off + /confirm) shuts down directly. Anything else (REST token, MCP) only files a
+  // request that a human has to approve.
+  async requestShutdown(source, chat, force) {
+    if (isHuman(source)) return this.queueCmd("off", source, chat, force);
+    const s = await this.load(), now = Date.now();
+    if (!this.espAlive(s, now)) return { queued: false, reason: "esp_offline" };
+    if (!s.pc.online) return { queued: false, reason: "off" };
+    if (s.approval && now - s.approval.ts < APPROVAL_TTL_MS) return { queued: false, reason: "approval_pending", expiresInS: Math.round((APPROVAL_TTL_MS - (now - s.approval.ts)) / 1000) };
+    if (s.cmd && now - s.cmd.ts < CMD_TTL_MS) return { queued: false, reason: "pending" };
+    s.approval = { source, ts: now };
+    this.addLog(s, "shutdown requested via " + source + ", waiting for approval");
+    await this.save();
+    const ids = (this.env.TELEGRAM_ALLOWED_IDS || "").split(",").map((x) => x.trim()).filter(Boolean);
+    for (const id of ids) await tgSend(this.env, id, "A shutdown of the PC was requested by " + source + ". Send /approve to allow it (the PC still refuses if anyone is logged in) or /deny. It expires in 10 minutes.");
+    return { queued: false, reason: "approval_required", expiresInS: APPROVAL_TTL_MS / 1000 };
+  }
+  async approveShutdown(by, chat) {
+    const s = await this.load(), now = Date.now(), a = s.approval;
+    if (!a || now - a.ts >= APPROVAL_TTL_MS) { if (a) { s.approval = null; await this.save(); } return { ok: false, reason: "none" }; }
+    s.approval = null;
+    this.addLog(s, "shutdown approved via " + by + " (requested by " + a.source + ")");
+    await this.save();
+    const r = await this.queueCmd("off", by, chat, false);       // approved shutdowns are never forced
+    return r.queued ? { ok: true, queued: true, id: r.id } : { ok: false, reason: r.reason };
+  }
+  async denyShutdown(by) {
+    const s = await this.load(), a = s.approval;
+    if (!a) return { ok: false, reason: "none" };
+    s.approval = null;
+    s.shutdown = { state: "refused", ts: Date.now() };
+    this.addLog(s, "shutdown request from " + a.source + " denied via " + by);
+    await this.save();
+    return { ok: true };
+  }
   requestCancel(source, chat) { return this.queueCmd("cancel", source, chat, false); }
 
   async cmdResult(s, c, res) {
@@ -432,6 +484,7 @@ export class WolState extends DurableObject {
         await this.cmdResult(s, c, p.sres || "");
       }
     }
+    if (s.approval && now - s.approval.ts >= APPROVAL_TTL_MS) { this.addLog(s, "shutdown approval request expired"); s.approval = null; }
     if (s.cmd && now - s.cmd.ts > CMD_TTL_MS) { this.addLog(s, "command expired undelivered"); s.cmd = null; }
     if (!p.online && s.notifyOff) {
       if (now - s.notifyOff.ts < 10 * MIN) {
@@ -468,7 +521,11 @@ export class WolState extends DurableObject {
       esp: { alive, lastSeenAgoS: s.esp ? Math.round((now - s.esp.lastSeen) / 1000) : null, rssi: s.esp ? s.esp.rssi : null },
       pc: { online: alive ? s.pc.online : null, sinceS: s.pc.since ? Math.round((now - s.pc.since) / 1000) : null },
       pending: !!s.pending,
-      shutdown: { state: s.shutdown.state, ageS: s.shutdown.ts ? Math.round((now - s.shutdown.ts) / 1000) : null, pending: !!s.cmd },
+      shutdown: {
+        state: s.approval && now - s.approval.ts < APPROVAL_TTL_MS ? "awaiting_approval" : s.shutdown.state,
+        ageS: s.shutdown.ts ? Math.round((now - s.shutdown.ts) / 1000) : null, pending: !!s.cmd,
+        awaitingApproval: s.approval && now - s.approval.ts < APPROVAL_TTL_MS ? { source: s.approval.source, expiresInS: Math.round((APPROVAL_TTL_MS - (now - s.approval.ts)) / 1000) } : null,
+      },
       lastWake: s.lastWake ? { agoS: Math.round((now - s.lastWake.ts) / 1000), source: s.lastWake.source } : null,
       log: s.log.slice(-10).reverse().map((e) => ({ agoS: Math.round((now - e.t) / 1000), m: e.m })),
     };
@@ -515,6 +572,7 @@ ul{list-style:none;margin:14px 0 0;padding:0;font-size:13px;color:var(--mut)}li{
 <div class="row"><span id="d2" class="dot"></span><span class="lbl">Wake relay (ESP8266)</span><span id="v2" class="val">…</span></div>
 <button id="wake">Wake PC</button>
 <button id="off" class="ghost2">Shut down PC</button><button id="cancel" class="ghost hide">Cancel shutdown</button><div id="msg"></div>
+<div id="appr" class="hide" style="margin-top:12px;padding:12px;border:1px solid var(--bad);border-radius:10px;font-size:14px"><div id="apprt" style="margin-bottom:8px"></div><button id="yes" style="margin-top:0">Approve shutdown</button><button id="no" class="ghost">Deny</button></div>
 <ul id="log"></ul>
 <button class="ghost" id="out">Sign out</button>
 </section>
@@ -533,6 +591,8 @@ async function refresh(){
   $('d2').className='dot'+(j.esp.alive?' on':' bad');
   $('v2').textContent=j.esp.alive?'connected':'offline (seen '+ago(j.esp.lastSeenAgoS)+' ago)';
   $('off').disabled=(a!==true)||j.shutdown.state==='scheduled';
+  const ap=j.shutdown.awaitingApproval;$('appr').className=ap?'':'hide';
+  if(ap)$('apprt').textContent='A shutdown was requested by '+ap.source+'. Approve it? (expires in '+Math.ceil(ap.expiresInS/60)+' min)';
   $('cancel').className='ghost'+(j.shutdown.state==='scheduled'&&a===true?'':' hide');
   const ul=$('log');ul.textContent='';
   j.log.forEach(function(e){const li=document.createElement('li');li.textContent=ago(e.agoS)+' ago  '+e.m;ul.appendChild(li)});
@@ -557,6 +617,14 @@ $('off').onclick=async function(){
     $('msg').textContent=!r.ok?'Failed':j.queued?'Shutdown sent. PC confirms within a few seconds.':j.reason==='off'?'Already off.':j.reason==='pending'?'A command is already being delivered.':j.reason==='esp_offline'?'Relay offline.':'Done';
   }catch(e){$('msg').textContent='Request failed'}
   setTimeout(refresh,8000);
+};
+$('yes').onclick=async function(){
+  try{const r=await call('/api/shutdown/approve','POST',{});const j=await r.json();$('msg').textContent=j.ok?'Approved. The PC confirms within a few seconds.':'Could not approve ('+(j.reason||r.status)+')'}catch(e){$('msg').textContent='Request failed'}
+  setTimeout(refresh,3000);
+};
+$('no').onclick=async function(){
+  try{await call('/api/shutdown/deny','POST',{});$('msg').textContent='Denied. The PC stays on.'}catch(e){$('msg').textContent='Request failed'}
+  setTimeout(refresh,1500);
 };
 $('cancel').onclick=async function(){
   try{const r=await call('/api/shutdown/cancel','POST',{});const j=await r.json();$('msg').textContent=j.queued?'Cancel sent.':'Could not cancel';}catch(e){$('msg').textContent='Request failed'}

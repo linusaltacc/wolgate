@@ -79,7 +79,13 @@ check("shutdown_pc listed when enabled", (await rpc(envS, "tools/list")).result.
 t = await tool(envS, "shutdown_pc"); check("shutdown with the relay offline -> isError", t.isError === true && /relay/.test(text(t)));
 await poll(envS, "online=1&rssi=-50&up=5");
 r = await (await call(envS, { jsonrpc: "2.0", id: 9, method: "tools/call", params: { name: "shutdown_pc", arguments: { force: true } } })).json();
-check("shutdown_pc queued", !r.result.isError && /sent/.test(text(r.result)));
+check("shutdown_pc only files a request that needs approval", !r.result.isError && /human has to approve/.test(text(r.result)));
+check("nothing is sent to the ESP before approval", (await poll(envS, "online=1&rssi=-50&up=9")) === "N");
+check("a second request is told one is already waiting", /already waiting/.test(text(await tool(envS, "shutdown_pc"))));
+const lg = await w.fetch(new Request("https://x/api/login", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ password: "pw" }) }), envS);
+const ck = lg.headers.get("Set-Cookie").split(";")[0];
+const ap = await (await w.fetch(new Request("https://x/api/shutdown/approve", { method: "POST", headers: { "content-type": "application/json", Cookie: ck }, body: "{}" }), envS)).json();
+check("a human approves through the web session", ap.ok === true);
 const out = await poll(envS, "online=1&rssi=-50&up=10");
 check("force argument is ignored: ESP receives S:<id>:0", /^S:[0-9a-f]{8}:0$/.test(out), out);
 t = await tool(envS, "cancel_pc_shutdown"); check("cancel while a command is in flight -> try again", !t.isError && /still being delivered/.test(text(t)));
